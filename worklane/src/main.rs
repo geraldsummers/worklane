@@ -15,6 +15,7 @@ use worklane_core::*;
 
 mod api;
 mod managed_pi;
+mod managed_pi_chat;
 mod tuios_live;
 
 /// The standard lane image recipe travels with every `worklane` binary.
@@ -23,10 +24,8 @@ const HOST_CODEX_MOUNT: &str = "/run/worklane-host-codex";
 const STANDARD_CONTAINERFILE_MARKER: &str = "worklane-standard-containerfile";
 /// High enough for tool-heavy workloads while still bounding runaway process creation.
 const LANE_PIDS_LIMIT: &str = "16384";
-/// Generic lane guidance; repository contributor rules must never enter the global seed.
-const LANE_AGENTS_MD: &str = include_str!("../../docs/agents/lane.md");
-const AGENT_AUTOMATION_MD: &str = include_str!("../../docs/agents/automation.md");
-const AGENT_MIGRATION_MD: &str = include_str!("../../docs/agents/MIGRATE.md");
+/// No stock instructions are published or seeded when the bundle is absent.
+const BUNDLED_AGENT_GUIDES: Option<[&str; 3]> = None;
 const AGENT_DOCS_INSTALLER: &str = include_str!("../../assets/worklane-agent-docs.py");
 /// Lane-local presenter for Herdr's experimental pane graphics API.
 const SHOW_IMAGE_SCRIPT: &str = include_str!("../../assets/worklane-show-image");
@@ -200,6 +199,9 @@ enum LaneAction {
         /// Skip writable-root drift detection; intended for fast dashboard polling.
         #[arg(long, hide = true)]
         fast: bool,
+        /// Observe the exact local Podman state without rewriting the frozen source registry.
+        #[arg(long, hide = true)]
+        readonly: bool,
     },
     /// Change the display name, preserving UUID, container, and Herdr session identity.
     Rename { lane: String, new_name: String },
@@ -219,10 +221,27 @@ enum LaneAction {
     /// Deliver one explicitly scoped Pi API key from JSON stdin, before first agent launch.
     /// Never reads ambient host authentication. Local opt-in v3 lanes only.
     PiCredential { lane: String },
+    /// Deliver only a generation-bound broker bearer; never the upstream provider key.
+    PiBroker { lane: String },
     /// Observe an existing Pi against its recorded process proof; never launches or retries.
     PiInspect { lane: String },
+    /// One bounded Pi RPC turn in the existing managed lane; JSON request on stdin.
+    PiChat { lane: String },
     /// Start the existing lane container.
-    Start { lane: String },
+    Start {
+        lane: String,
+        /// Local systemd TUIOS only: require the saved session, without shell or Pi bootstrap.
+        #[arg(long)]
+        saved_session: bool,
+    },
+    /// Read a saved TUIOS Pi pane as an inert shell, not as live agent authority.
+    TuiosInspectSaved { lane: String },
+    /// Protocol advertised by the pinned binary before a qualification effect.
+    SavedRestoreProtocol,
+    /// Create a stopped isolated container; never run it or mount the Pi broker.
+    SavedRestorePrepare { lane: String, state_sha256: String, memory_mib: u32 },
+    /// Start the exact cold container once, using the pinned saved state only.
+    SavedRestoreStart { lane: String, container: String, state_sha256: String },
     /// Start and bootstrap a lane's persistent Herdr workspace without attaching a TTY.
     Open { lane: String },
     /// Stop the lane container, preserving its selected directory.
@@ -856,8 +875,13 @@ fn append_credential_mounts(args: &mut Vec<String>, spec: &LaneSpec) -> Result<(
     append_credential_mounts_with(args, spec, credential_mounts(spec)?, &export_gh_credentials)
 }
 fn create_local_container<R: Runner>(r: &R, spec: &LaneSpec, name: &str) -> Result<()> {
+    assemble_local_container(r, spec, name, None)
+}
+
+fn assemble_local_container<R: Runner>(r: &R, spec: &LaneSpec, name: &str, saved_memory_mib: Option<u32>) -> Result<()> {
+    let managed_memory_mib = if saved_memory_mib.is_some() { saved_memory_mib } else { managed_pi::managed_memory_mib(spec)? };
     let mut credential_args = Vec::new();
-    append_credential_mounts(&mut credential_args, spec)?;
+    if saved_memory_mib.is_none() { append_credential_mounts(&mut credential_args, spec)?; }
     if !image_exists(r, &spec.profile.image)? {
         if spec.profile.terminal_backend == TerminalBackend::TuiosV3 {
             bail!("tuios-v3 requires a prebuilt verified TUIOS image in the selected Podman store")
@@ -869,13 +893,20 @@ fn create_local_container<R: Runner>(r: &R, spec: &LaneSpec, name: &str) -> Resu
     fs::create_dir_all(&scratch_path)?;
     let (_, uid, _) = current_identity(r)?;
     let runtime = spec.profile.effective_runtime();
+    let configuration_hash = if saved_memory_mib.is_some() {
+        let mut saved_fixture = spec.clone();
+        saved_fixture.profile.mounts.clear();
+        runtime_config_sha256(&saved_fixture)?
+    } else { runtime_config_sha256(spec)? };
     let mut a = vec![
-        "run".into(),
-        "-d".into(),
+        if saved_memory_mib.is_some() { "create" } else { "run" }.into(),
+    ];
+    if saved_memory_mib.is_none() { a.push("-d".into()); }
+    a.extend([
         "--name".into(),
         name.into(),
         "--pids-limit".into(),
-        LANE_PIDS_LIMIT.into(),
+        if managed_memory_mib.is_some() { "256".into() } else { LANE_PIDS_LIMIT.into() },
         "--userns=keep-id".into(),
         "--read-only".into(),
         "--volume".into(),
@@ -889,7 +920,7 @@ fn create_local_container<R: Runner>(r: &R, spec: &LaneSpec, name: &str) -> Resu
         "--label".into(),
         format!("io.worklane.name={}", spec.session_name),
         "--label".into(),
-        format!("io.worklane.config-sha256={}", runtime_config_sha256(spec)?),
+        format!("io.worklane.config-sha256={configuration_hash}"),
         "--env".into(),
         format!("WORKLANE_NAME={}", spec.name),
         "--env".into(),
@@ -904,7 +935,14 @@ fn create_local_container<R: Runner>(r: &R, spec: &LaneSpec, name: &str) -> Resu
             spec.project_path.display(),
             spec.container_home().display()
         ),
-    ];
+    ]);
+    if saved_memory_mib.is_some() {
+        a.extend(["--label".into(), "io.worklane.saved-restore=1".into(), "--pull=never".into()]);
+    }
+    if let Some(memory) = managed_memory_mib {
+        a.extend(["--memory".into(), format!("{memory}m"), "--memory-swap".into(),
+            format!("{memory}m")]);
+    }
     match runtime {
         RuntimeMode::Systemd => a.extend([
             "--systemd=always".into(),
@@ -917,7 +955,7 @@ fn create_local_container<R: Runner>(r: &R, spec: &LaneSpec, name: &str) -> Resu
     if let Some(timezone) = host_timezone() {
         a.extend(["--env".into(), format!("TZ={timezone}")]);
     }
-    for mount in &spec.profile.mounts {
+    for mount in spec.profile.mounts.iter().filter(|_| saved_memory_mib.is_none()) {
         a.extend([
             "--mount".into(),
             format!(
@@ -950,7 +988,7 @@ fn create_local_container<R: Runner>(r: &R, spec: &LaneSpec, name: &str) -> Resu
         }
     }
     podman(r, a)?;
-    if runtime == RuntimeMode::Systemd {
+    if runtime == RuntimeMode::Systemd && saved_memory_mib.is_none() {
         wait_for_systemd_user_manager(r, spec, name, &uid)?;
     }
     Ok(())
@@ -1008,6 +1046,15 @@ fn append_profile_devices(args: &mut Vec<String>, profile: &Profile) {
     }
 }
 fn ensure_local_started<R: Runner>(r: &R, spec: &LaneSpec) -> Result<()> {
+    ensure_local_started_mode(r, spec, true)
+}
+
+fn ensure_local_started_mode<R: Runner>(r: &R, spec: &LaneSpec, allow_create: bool) -> Result<()> {
+    match saved_restore_marker(spec, "prepare").symlink_metadata() {
+        Ok(_) => bail!("ordinary start/open cannot adopt a qualification saved-restore fixture"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error).context("cannot check saved restore fixture ownership"),
+    }
     match host_runtime_state(r, spec)?.as_str() {
         "running" => {
             verify_container_owner(r, &spec.container_name(), spec)?;
@@ -1016,7 +1063,8 @@ fn ensure_local_started<R: Runner>(r: &R, spec: &LaneSpec) -> Result<()> {
                 wait_for_systemd_user_manager(r, spec, &spec.container_name(), &uid)?;
             }
         }
-        "absent" => create_local_container(r, spec, &spec.container_name())?,
+        "absent" if allow_create => create_local_container(r, spec, &spec.container_name())?,
+        "absent" => bail!("saved-session start cannot create a missing container"),
         "stopped" | "exited" | "created" => {
             verify_container_owner(r, &spec.container_name(), spec)?;
             podman(r, ["start", &spec.container_name()])?;
@@ -1821,7 +1869,11 @@ fn import_local_lane(runner: &impl Runner, store: &Store, path: &Path) -> Result
         bail!("manifest must be located at <directory>/.worklane/lane.toml")
     }
     let spec = read_lane_spec(&manifest, "local".into(), None)?;
-    validate_profile(&spec.profile, &spec.container_home(), true)?;
+    // Import registers a stopped lane before graph-owned runtime authorities
+    // (such as the managed Pi broker socket) exist. Mount paths are checked
+    // structurally here; local START rechecks their actual sources BEFORE
+    // creating a container. Never synthesize a broker socket for import.
+    validate_profile(&spec.profile, &spec.container_home(), false)?;
     if let Ok(existing) = store.index(&spec.id) {
         if existing.host != spec.host || existing.manifest_path != manifest {
             bail!(
@@ -2220,6 +2272,120 @@ fn bootstrap_tuios_with_runner(r: &impl Runner, spec: &LaneSpec) -> Result<()> {
     Ok(())
 }
 
+// The image-owned systemd user unit loads the saved TUIOS state. This path
+// must not fall back to `tuios new`, hook installation, shell setup, or Pi open.
+fn start_saved_tuios_session(r: &impl Runner, spec: &LaneSpec) -> Result<()> {
+    if spec.host != "local"
+        || spec.profile.terminal_backend != TerminalBackend::TuiosV3
+        || spec.profile.effective_runtime() != RuntimeMode::Systemd
+    {
+        bail!("saved session start requires a local systemd TUIOS lane")
+    }
+    validate_profile(&spec.profile, &spec.container_home(), true)?;
+    validate_tuios_image(spec)?;
+    let _lock = lock_lane_operation(spec)?;
+    ensure_no_pending_operation(spec, "saved session start")?;
+    ensure_local_started_mode(r, spec, false)?;
+    tuios_live::read_saved_session(r, spec)?;
+    Ok(())
+}
+
+fn saved_restore_marker(spec: &LaneSpec, phase: &str) -> PathBuf {
+    data_dir().join(format!("saved-restore-v1-{}-{phase}.intent", spec.id))
+}
+
+fn claim_saved_restore(spec: &LaneSpec, phase: &str, binding: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = saved_restore_marker(spec, phase);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
+        .context("saved restore already attempted; reconcile, never replay")?;
+    file.write_all(binding.as_bytes())?;
+    file.sync_all()?;
+    fs::File::open(path.parent().context("missing saved restore intent root")?)?.sync_all()?;
+    Ok(())
+}
+
+fn saved_restore_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn require_qualification_saved_restore(spec: &LaneSpec, state_sha256: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if spec.host != "local" || spec.profile.terminal_backend != TerminalBackend::TuiosV3
+        || spec.profile.effective_runtime() != RuntimeMode::Systemd || spec.profile.network != "none"
+        || spec.container_home() != Path::new("/home/dev") || spec.profile.mount_codex_credentials
+        || spec.profile.mount_gh_credentials || !spec.profile.devices.is_empty()
+        || !spec.profile.image.strip_prefix("sha256:").is_some_and(saved_restore_hex)
+        || spec.image_digest.as_ref() != Some(&spec.profile.image) || !saved_restore_hex(state_sha256)
+    {
+        bail!("saved restore requires an isolated, pinned systemd TUIOS fixture")
+    }
+    validate_lane_id(&spec.id)?;
+    validate_tuios_image(spec)?;
+    let session = spec.session_name();
+    if session.is_empty() || !session.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+        bail!("invalid saved restore session")
+    }
+    let path = spec.project_path.join(format!(".local/state/tuios/sessions/{session}.json"));
+    if path.canonicalize()? != path {
+        bail!("foreign saved restore state path")
+    }
+    let mut bytes = Vec::new();
+    let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1 || metadata.mode() & 0o022 != 0 {
+        bail!("unsafe saved restore state file")
+    }
+    file.take(1_048_577).read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 || format!("{:x}", Sha256::digest(&bytes)) != state_sha256
+        || serde_json::from_slice::<serde_json::Value>(&bytes)?["name"] != session {
+        bail!("saved restore state differs from owner pin or selected session")
+    }
+    let scratch = spec.project_path.join(".tmp");
+    match scratch.symlink_metadata() {
+        Ok(meta) if meta.is_dir() && scratch.canonicalize()? == scratch => {},
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+        _ => bail!("foreign saved restore scratch mount"),
+    }
+    Ok(())
+}
+
+fn prepare_qualification_saved_restore(r: &impl Runner, spec: &LaneSpec, state_sha256: &str, memory_mib: u32) -> Result<()> {
+    let _lock = lock_lane_operation(spec)?;
+    ensure_no_pending_operation(spec, "qualification saved restore prepare")?;
+    require_qualification_saved_restore(spec, state_sha256)?;
+    let name = spec.container_name();
+    if !(256..=65536).contains(&memory_mib) || host_runtime_state(r, spec)? != "absent" {
+        bail!("saved restore preparation requires a vacant owned fixture")
+    }
+    claim_saved_restore(spec, "prepare", state_sha256)?;
+    assemble_local_container(r, spec, &name, Some(memory_mib))
+}
+
+fn start_qualification_saved_restore(r: &impl Runner, spec: &LaneSpec, cid: &str, state_sha256: &str) -> Result<()> {
+    let _lock = lock_lane_operation(spec)?;
+    ensure_no_pending_operation(spec, "qualification saved restore start")?;
+    require_qualification_saved_restore(spec, state_sha256)?;
+    if !saved_restore_hex(cid) || fs::read_to_string(saved_restore_marker(spec, "prepare"))? != state_sha256
+        || !matches!(host_runtime_state(r, spec)?.as_str(), "created" | "configured") {
+        bail!("saved restore start requires exactly the prepared cold container")
+    }
+    let name = spec.container_name();
+    verify_container_owner(r, &name, spec)?;
+    let observed = podman(r, ["inspect", "--format", "{{.Id}}|{{ index .Config.Labels \"io.worklane.saved-restore\" }}", &name])?;
+    if observed != format!("{cid}|1") { bail!("foreign saved restore container") }
+    claim_saved_restore(spec, "start", cid)?;
+    podman(r, ["start", cid])?;
+    let (_, uid, _) = current_identity(r)?;
+    wait_for_systemd_user_manager(r, spec, &name, &uid)?;
+    tuios_live::read_saved_session(r, spec)?;
+    Ok(())
+}
+
 fn bootstrap_herdr_script() -> &'static str {
     r#"set -eu
 agent="$(cat "$HOME/.config/worklane/agent" 2>/dev/null || printf codex)"
@@ -2356,17 +2522,26 @@ primary_pane="$(herdr --session "$session" pane list --workspace "$workspace_id"
 herdr --session "$session" pane run "$primary_pane" "$agent_command" >/dev/null
 "#;
 
-fn agent_docs_bootstrap_script() -> String {
+fn agent_docs_bootstrap_script(guides: Option<[&str; 3]>) -> String {
+    let Some([lane, automation, migration]) = guides else {
+        return String::new();
+    };
     let documents = serde_json::json!({
-        "lane.md": LANE_AGENTS_MD,
-        "automation.md": AGENT_AUTOMATION_MD,
-        "MIGRATE.md": AGENT_MIGRATION_MD,
+        "lane.md": lane,
+        "automation.md": automation,
+        "MIGRATE.md": migration,
     });
     // A JSON-encoded string is also a Python string literal. Encoding twice keeps
     // document text out of executable Python and the shell's heredoc delimiter.
     let payload = serde_json::to_string(&documents.to_string()).expect("documents serialize");
     format!(
-        "python3 - <<'WORKLANE_AGENT_DOCS'\n{AGENT_DOCS_INSTALLER}\ninstall(Path.home(), json.loads({payload}))\nWORKLANE_AGENT_DOCS"
+        r#"python3 - <<'WORKLANE_AGENT_DOCS'
+{AGENT_DOCS_INSTALLER}
+install(Path.home(), json.loads({payload}))
+WORKLANE_AGENT_DOCS
+if [ "${{WORKLANE_AGENT:-codex}}" = pi ] && [ ! -e "$HOME/AGENTS.md" ] && [ ! -L "$HOME/AGENTS.md" ]; then
+  ln -s "$HOME/.local/share/worklane/agent-docs/current/lane.md" "$HOME/AGENTS.md"
+fi"#
     )
 }
 
@@ -2524,11 +2699,8 @@ while :; do
 done
 WORKLANE_GIT_DIFF_PANE_MANAGER
 chmod 755 "$HOME/.local/share/worklane/bin/worklane-git-diff-pane-manager"
-{agent_docs}
-if [ "${{WORKLANE_AGENT:-codex}}" = pi ] && [ ! -e "$HOME/AGENTS.md" ] && [ ! -L "$HOME/AGENTS.md" ]; then
-  ln -s "$HOME/.local/share/worklane/agent-docs/current/lane.md" "$HOME/AGENTS.md"
-fi"#,
-        agent_docs = agent_docs_bootstrap_script(),
+{agent_docs}"#,
+        agent_docs = agent_docs_bootstrap_script(BUNDLED_AGENT_GUIDES),
     );
     script
 }
@@ -2736,9 +2908,24 @@ fn execute_local_session(
     if spec.host != "local" {
         bail!("local session operation requires a local lane")
     }
+    // Import may precede the late broker socket. Every local session path
+    // must attest its real mount source before EnsureStarted or any runner
+    // action; a missing socket can never start a native container.
+    validate_profile(&spec.profile, &spec.container_home(), true)?;
     validate_tuios_image(spec)?;
     let mut snapshot = None;
-    for step in local_session_steps(spec.profile.terminal_backend, activity) {
+    // A managed broker bearer is delivered only after the container exists. Do not
+    // launch Pi during Start: Open alone launches it after broker delivery.
+    const MANAGED_START: &[LocalSessionStep] = &[
+        LocalSessionStep::EnsureStarted, LocalSessionStep::Shell, LocalSessionStep::Tuios,
+    ];
+    let steps = if spec.profile.terminal_backend == TerminalBackend::TuiosV3
+        && activity == LocalSessionActivity::Start && managed_pi::is_managed(spec)? {
+        MANAGED_START
+    } else {
+        local_session_steps(spec.profile.terminal_backend, activity)
+    };
+    for step in steps {
         let result = ops.perform(spec, *step)?;
         match step {
             LocalSessionStep::TuiosSnapshot | LocalSessionStep::HerdrSnapshot => {
@@ -3152,9 +3339,17 @@ fn main() -> Result<()> {
                 LaneAction::Import { path } => {
                     emit(cli.json, &import_local_lane(&runner, &store, &path)?)
                 }
-                LaneAction::Inspect { lane, fast } => {
+                LaneAction::Inspect { lane, fast, readonly } => {
                     let s = store.lane(&lane)?;
-                    let status = if fast {
+                    let status = if readonly {
+                        if s.host != "local" { bail!("read-only native observation requires a local lane") }
+                        let mut observed = store.lanes()?.into_iter().find(|status| status.spec.id == s.id)
+                            .context("selected lane absent from native registry")?;
+                        observed.state = host_runtime_state(&runner, &s)?;
+                        observed.runtime_started_at = host_runtime_started_at(&runner, &s, &observed.state)?;
+                        observed.cached_at = Utc::now();
+                        observed
+                    } else if fast {
                         refresh_state_only(&runner, &store, &s)?
                     } else {
                         refresh(&runner, &store, &s)?
@@ -3187,6 +3382,48 @@ fn main() -> Result<()> {
                             &data_dir().join("v3-pi-process"),
                         )?,
                     )
+                }
+                LaneAction::PiChat { lane } => {
+                    let s = store.lane(&lane)?;
+                    if s.host != "local" || s.profile.terminal_backend != TerminalBackend::TuiosV3 ||
+                        !managed_pi::is_managed(&s)? {
+                        bail!("Pi RPC chat requires the existing managed v3 lane")
+                    }
+                    // PiInspect acquires the lane lock itself; never recursively acquire it.
+                    tuios_live::inspect_live_pi_for_chat_with_runner(&runner, &s,
+                        &data_dir().join("v3-pi-process"))?;
+                    let _lock = lock_lane_operation(&s)?;
+                    ensure_no_pending_operation(&s, "pi-chat")?;
+                    verify_container_owner(&runner, &s.container_name(), &s)?;
+                    if runner.run("podman", &["info".into(), "--format".into(),
+                        "{{.Host.Security.Rootless}}".into()])?.trim() != "true" {
+                        bail!("Pi RPC chat requires rootless Podman")
+                    }
+                    let mut input = Vec::new();
+                    io::stdin().take(16385).read_to_end(&mut input)?;
+                    if input.len() > 16384 { bail!("oversized Pi RPC turn") }
+                    let request: managed_pi_chat::ChatRequest = serde_json::from_slice(&input)?;
+                    let answer = managed_pi_chat::chat(&s, &request, &data_dir())?;
+                    emit(cli.json, &managed_pi_chat::ChatResult::new(&request, &answer))
+                }
+                LaneAction::PiBroker { lane } => {
+                    let s = store.lane(&lane)?;
+                    if s.host != "local" || s.profile.terminal_backend != TerminalBackend::TuiosV3 {
+                        bail!("managed Pi broker requires a local v3 lane")
+                    }
+                    let _lock = lock_lane_operation(&s)?;
+                    ensure_no_pending_operation(&s, "pi-broker")?;
+                    let mut input = Vec::new();
+                    io::stdin().take((managed_pi::MAX_INPUT + 1) as u64).read_to_end(&mut input)?;
+                    verify_container_owner(&runner, &s.container_name(), &s)?;
+                    if runner.run("podman", &["info".into(), "--format".into(),
+                        "{{.Host.Security.Rootless}}".into()])?.trim() != "true" {
+                        bail!("managed broker requires rootless Podman")
+                    }
+                    let (_, uid, _) = current_identity(&runner)?;
+                    let scope = managed_pi::deliver_broker(&runner, &s,
+                        &data_dir().join("v3-pi-process"), &uid, &input, Utc::now().timestamp())?;
+                    emit(cli.json, &scope)
                 }
                 LaneAction::PiCredential { lane } => {
                     let s = store.lane(&lane)?;
@@ -3225,8 +3462,29 @@ fn main() -> Result<()> {
                     )?;
                     emit(cli.json, &scope)
                 }
-                LaneAction::Start { lane } => {
+                LaneAction::SavedRestoreProtocol => {
+                    emit(cli.json, &serde_json::json!({"protocol":"managed-saved-restore-v1"}))
+                }
+                LaneAction::SavedRestorePrepare { lane, state_sha256, memory_mib } => {
                     let s = store.lane(&lane)?;
+                    prepare_qualification_saved_restore(&runner, &s, &state_sha256, memory_mib)?;
+                    emit(cli.json, &serde_json::json!({"lane_id":s.id}))
+                }
+                LaneAction::SavedRestoreStart { lane, container, state_sha256 } => {
+                    let s = store.lane(&lane)?;
+                    start_qualification_saved_restore(&runner, &s, &container, &state_sha256)?;
+                    emit(cli.json, &serde_json::json!({"lane_id":s.id}))
+                }
+                LaneAction::TuiosInspectSaved { lane } => {
+                    let s = store.lane(&lane)?;
+                    emit(cli.json, &tuios_live::inspect_saved_pane(&runner, &s)?)
+                }
+                LaneAction::Start { lane, saved_session } => {
+                    let s = store.lane(&lane)?;
+                    if saved_session {
+                        start_saved_tuios_session(&runner, &s)?;
+                        return emit(cli.json, &refresh(&runner, &store, &s)?);
+                    }
                     validate_tuios_image(&s)?;
                     ensure_no_pending_operation(&s, "start")?;
                     report_phase(
@@ -3884,6 +4142,37 @@ mod tests {
         bad.profile.agent = AgentKind::Pi;
         bad.profile.embedded_containerfile = true;
         assert!(execute_local_session(&mock(), &bad, LocalSessionActivity::Start).is_err());
+        let missing_broker =
+            std::env::temp_dir().join(format!("worklane-missing-broker-{}", uuid::Uuid::new_v4()));
+        let mut late = native.clone();
+        late.profile.mounts.push(MountSpec {
+            source: missing_broker.clone(),
+            target: PathBuf::from("/run/worklane-pi/broker.sock"),
+            read_only: true,
+        });
+        assert!(!missing_broker.exists());
+        let no_socket = mock();
+        assert!(
+            execute_local_session(&no_socket, &late, LocalSessionActivity::Start)
+                .unwrap_err()
+                .to_string()
+                .contains("profile mount source does not exist")
+        );
+        assert!(
+            no_socket.calls.lock().unwrap().is_empty(),
+            "missing broker must not invoke EnsureStarted"
+        );
+        let no_open = mock();
+        assert!(
+            execute_local_session(&no_open, &late, LocalSessionActivity::Open)
+                .unwrap_err()
+                .to_string()
+                .contains("profile mount source does not exist")
+        );
+        assert!(
+            no_open.calls.lock().unwrap().is_empty(),
+            "missing broker must not launch Pi"
+        );
         bad = native;
         bad.host = "remote".into();
         assert!(
@@ -4469,6 +4758,63 @@ mod tests {
         lane.profile.agent = AgentKind::Codex;
         assert!(bootstrap_tuios_with_runner(&runner, &lane).is_err());
         assert_eq!(runner.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn saved_session_start_does_not_create_or_bootstrap_when_native_readback_fails() {
+        struct SavedRunner {
+            starts: std::cell::Cell<u32>,
+            ready: bool,
+            present: bool,
+        }
+        impl Runner for SavedRunner {
+            fn run(&self, program: &str, args: &[String]) -> Result<String> {
+                match (program, args[0].as_str()) {
+                    ("id", "-un") => Ok("dev".into()),
+                    ("id", "-u" | "-g") => Ok("1000".into()),
+                    ("podman", "inspect") if args[2] == "{{.State.Status}}" => Ok("exited".into()),
+                    ("podman", "inspect") => Ok(fixture_owner_label(args)),
+                    ("podman", "start") => {
+                        self.starts.set(self.starts.get() + 1);
+                        Ok(String::new())
+                    }
+                    ("podman", "exec") => {
+                        let index = args.iter().position(|a| a == "tuios").unwrap();
+                        assert_eq!(&args[index..], ["tuios", "list-agents", "-s", "test", "--all", "--json"]);
+                        Ok(serde_json::json!({"success": self.ready, "session":"test", "agents":[
+                            {"session":"test", "window_id":"saved-window"}]}).to_string())
+                    }
+                    _ => panic!("unexpected saved-session command: {program} {args:?}"),
+                }
+            }
+            fn run_output(&self, program: &str, args: &[String]) -> Result<ProcessOutput> {
+                assert_eq!(program, "podman");
+                let exists = args.starts_with(&["container".into(), "exists".into()]);
+                assert!(exists || args.ends_with(&["systemctl".into(), "--user".into(), "show-environment".into()]));
+                Ok(ProcessOutput { code: if exists && !self.present { 1 } else { 0 },
+                    stdout: String::new(), stderr: String::new() })
+            }
+        }
+        let root = std::env::temp_dir().join(format!("worklane-saved-start-{}", uuid::Uuid::new_v4()));
+        let mut lane = spec("local");
+        lane.project_path = root.clone();
+        lane.name = "renamed-display".into();
+        lane.profile.terminal_backend = TerminalBackend::TuiosV3;
+        lane.profile.embedded_containerfile = false;
+        lane.profile.agent = AgentKind::Pi;
+        lane.profile.runtime = RuntimeMode::Systemd;
+        fs::create_dir_all(lane.manifest_path().parent().unwrap()).unwrap();
+        fs::write(lane.manifest_path(), b"original fixture bytes").unwrap();
+        for ready in [false, true] {
+            let runner = SavedRunner { starts: std::cell::Cell::new(0), ready, present: true };
+            assert_eq!(start_saved_tuios_session(&runner, &lane).is_ok(), ready);
+            assert_eq!(runner.starts.get(), 1);
+            assert_eq!(fs::read(lane.manifest_path()).unwrap(), b"original fixture bytes");
+        }
+        let missing = SavedRunner { starts: std::cell::Cell::new(0), ready: false, present: false };
+        assert!(start_saved_tuios_session(&missing, &lane).is_err());
+        assert_eq!(missing.starts.get(), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5459,6 +5805,16 @@ esac
         lane.profile.terminal_backend = TerminalBackend::TuiosV3;
         lane.profile.agent = AgentKind::Pi;
         lane.profile.embedded_containerfile = false;
+        let late_broker = root.join("control/run/broker.sock");
+        lane.profile.mounts.push(MountSpec {
+            source: late_broker.clone(),
+            target: PathBuf::from("/run/worklane-pi/broker.sock"),
+            read_only: true,
+        });
+        assert!(
+            !late_broker.exists(),
+            "import must not fabricate a runtime broker"
+        );
         std::fs::create_dir_all(&lane.project_path).unwrap();
         write_lane_spec(&lane).unwrap();
         std::fs::write(lane.project_path.join("user-data"), "persistent").unwrap();
@@ -6542,9 +6898,15 @@ esac
     fn agent_docs_bootstrap_publishes_complete_guidance_and_preserves_custom_rules() {
         let home = std::env::temp_dir().join(format!("worklane-docs-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&home).unwrap();
+        let guides = [
+            "lane fixture\n",
+            "automation fixture\n",
+            "migration fixture\n",
+        ];
         let run = || {
             Command::new("zsh")
-                .args(["-c", &agent_docs_bootstrap_script()])
+                .args(["-c", &agent_docs_bootstrap_script(Some(guides))])
+                .env("WORKLANE_AGENT", "codex")
                 .env("HOME", &home)
                 .status()
                 .unwrap()
@@ -6552,16 +6914,14 @@ esac
         assert!(run().success());
         let current = home.join(".local/share/worklane/agent-docs/current");
         for (name, expected) in [
-            ("lane.md", LANE_AGENTS_MD),
-            ("automation.md", AGENT_AUTOMATION_MD),
-            ("MIGRATE.md", AGENT_MIGRATION_MD),
+            ("lane.md", guides[0]),
+            ("automation.md", guides[1]),
+            ("MIGRATE.md", guides[2]),
         ] {
             assert_eq!(fs::read_to_string(current.join(name)).unwrap(), expected);
         }
         let active = home.join(".codex/AGENTS.md");
-        assert!(fs::read_to_string(&active)
-            .unwrap()
-            .starts_with(LANE_AGENTS_MD));
+        assert!(fs::read_to_string(&active).unwrap().starts_with(guides[0]));
         fs::write(&active, "Keep my project preferences.\n").unwrap();
         assert!(run().success());
         assert_eq!(
@@ -6702,13 +7062,12 @@ esac
             0o600
         );
         let guidance = home.join("AGENTS.md");
-        assert!(guidance.is_symlink());
-        assert!(fs::read_to_string(&guidance)
-            .unwrap()
-            .starts_with(LANE_AGENTS_MD));
+        assert_eq!(
+            fs::symlink_metadata(&guidance).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
 
         fs::write(&config, "{\"provider\":\"custom\"}\n").unwrap();
-        fs::remove_file(&guidance).unwrap();
         fs::write(&guidance, "Keep my own lane instructions.\n").unwrap();
         assert!(run_bootstrap().success());
         assert_eq!(
@@ -6764,23 +7123,6 @@ esac
         assert!(EMBEDDED_CONTAINERFILE.contains("xvfb"));
         assert!(!EMBEDDED_CONTAINERFILE.contains("openjdk-"));
         assert!(!EMBEDDED_CONTAINERFILE.contains(" chromium kotlin"));
-        assert!(LANE_AGENTS_MD.contains("immutable operating-system root filesystem"));
-        assert!(LANE_AGENTS_MD.contains("Use SDKMAN"));
-        assert!(LANE_AGENTS_MD.contains("$HOME/.sdkman"));
-        assert!(LANE_AGENTS_MD.contains("Do not use `/tmp` for anything"));
-        assert!(LANE_AGENTS_MD.contains("Herdr is the lane session manager"));
-        assert!(AGENT_AUTOMATION_MD.contains("Engineering autonomous lane behavior"));
-        assert!(AGENT_AUTOMATION_MD.contains("$HOME/.config/systemd/user/"));
-        assert!(AGENT_AUTOMATION_MD.contains("systemd-run --user"));
-        assert!(AGENT_AUTOMATION_MD.contains("journalctl --user-unit"));
-        assert!(LANE_AGENTS_MD.contains("Showing images to the human"));
-        assert!(LANE_AGENTS_MD.contains("worklane-show-image"));
-        assert!(LANE_AGENTS_MD.contains("Ghostty"));
-        assert!(LANE_AGENTS_MD.contains("Agents may delegate concrete, bounded subtasks"));
-        assert!(LANE_AGENTS_MD.contains("agent--root--api.md"));
-        assert!(!LANE_AGENTS_MD.contains("scripts/release-check"));
-        assert!(!LANE_AGENTS_MD.contains("podman_lab@"));
-        assert!(AGENT_MIGRATION_MD.contains("Back up and merge"));
         let shell = bootstrap_shell_script();
         assert!(shell.contains("cd \"${WORKLANE_WORKSPACE:-$HOME}\""));
         assert!(shell.contains("cwd=\"${WORKLANE_WORKSPACE:-$HOME}\""));
@@ -6793,8 +7135,7 @@ esac
         assert!(SHOW_IMAGE_SCRIPT.contains("pane.graphics.info"));
         assert!(!shell.contains("WORKLANE_CODEX_WRAPPER"));
         assert!(!shell.contains("codex_config=\"$HOME/.codex/config.toml\""));
-        assert!(shell
-            .contains("if [ \"${WORKLANE_AGENT:-codex}\" = pi ] && [ ! -e \"$HOME/AGENTS.md\" ]"));
+        assert!(!shell.contains("$HOME/AGENTS.md"));
         assert!(shell.contains("$HOME/.local/share/worklane/bin/worklane-git-diff-pane"));
         assert!(shell.contains("$HOME/.local/share/worklane/bin/worklane-git-diff-pane-manager"));
         assert!(shell.contains("$HOME/.local/share/worklane/bin/worklane-terminal-bell"));
@@ -6808,8 +7149,8 @@ esac
         assert!(shell.contains("pane split \"$target\" --direction right --ratio 0.7"));
         assert!(shell.contains("pane run \"$diff_pane\" \"$watcher\""));
         assert!(shell.contains(GIT_DIFF_PANE_SCRIPT));
-        assert!(shell.contains(AGENT_DOCS_INSTALLER));
-        assert!(shell.contains(&agent_docs_bootstrap_script()));
+        assert!(!shell.contains(AGENT_DOCS_INSTALLER));
+        assert!(!shell.contains("WORKLANE_AGENT_DOCS"));
     }
 
     #[test]

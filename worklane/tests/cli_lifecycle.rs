@@ -8,6 +8,8 @@ use worklane_core::{
     write_lane_spec, AgentKind, LaneSpec, Profile, RuntimeMode, Store, TerminalBackend,
 };
 
+mod managed_saved_restore_cli;
+
 const SMOKE_ID: &str = "00000000-0000-4000-8000-000000000001";
 const REGISTRY_ONLY_ID: &str = "00000000-0000-4000-8000-000000000002";
 const STALE_ID: &str = "00000000-0000-4000-8000-000000000003";

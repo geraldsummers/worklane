@@ -39,31 +39,10 @@ Herdr's native pane-graphics API.
 
 ## Agent guidance
 
-Worklane currently bundles Codex and installs its Herdr integration. Herdr can recognize
-other agents, but Worklane does not install agent-specific instructions for them.
+Builds from this checkout do not bundle or seed default agent instructions. Attach leaves
+existing lane-local guidance and user overrides unchanged.
 
-On attach (including `--shell`), the owning host's Worklane binary publishes its embedded
-reference bundle at `$HOME/.local/share/worklane/agent-docs/current` inside the lane.
-The bundle includes the lane guide, automation recipes, migration checklist, and a
-content-derived `REVISION`. Attach seeds `$HOME/.codex/AGENTS.md` only if neither it nor
-`AGENTS.override.md` exists. Existing files, including empty files and symlinks, are preserved.
-The repository's contributor `AGENTS.md` is not part of the lane prompt.
-
-For an existing lane, attach with the updated owning-host binary, then ask an agent:
-
-> Read `$HOME/.local/share/worklane/agent-docs/current/MIGRATE.md` and migrate my active
-> instructions to that guidance, preserving my custom rules and backing up affected files.
-
-The agent performs the merge; attach never rewrites active instructions or launches a
-migration agent. Custom `CODEX_HOME` locations need explicit migration. A running Codex
-session does not automatically reload initial instructions; start a new run after migration.
-The bundle is refreshed from the attaching binary, so an older host binary carries older
-guidance. Update the owning host before adopting a new version.
-
-- [Lane guide](docs/agents/lane.md): writable paths, tools, Herdr, coordination, and progress.
-- [TUIOS v3 transition](docs/tuios-v3-transition.md): opt-in native start/open/attach and fail-closed Pi process checks; authenticated model access, restart recovery, and full migration remain unverified.
-- [Automation](docs/agents/automation.md): user services, allowance-driven work, and `scripts/codex-bulk`.
-- [Migration checklist](docs/agents/MIGRATE.md): backup, merge, verification, and rollback.
+See the [TUIOS v3 transition](docs/tuios-v3-transition.md) for the opt-in native start/open/attach path.
 
 The standard image configures Codex with approvals disabled and `danger-full-access`.
 The lane's immutable root and container configuration apply to both interactive and scripted
@@ -267,8 +246,7 @@ Do not upgrade production lanes to this profile during the pilot.
 
 ## Development and release
 
-See [contributor instructions](AGENTS.md) for coordination, the local toolchain, and required
-checks. The commands below run on the build/controller host from a Worklane checkout.
+The commands below run on the build/controller host from a Worklane checkout.
 
 ### Build
 

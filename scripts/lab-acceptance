@@ -90,9 +90,9 @@ remote "$R '$REMOTE_ROOT/bin/worklane' --json lane refresh --all"; pass lane.ref
 remote "$R '$REMOTE_ROOT/bin/worklane' --json lane rename '$LANE_NAME' '${LANE_NAME}-r'"; LANE_NAME="${LANE_NAME}-r"; pass lane.rename
 remote "$R sh -c 'printf \"exit\\n\" | script -qec \"$REMOTE_ROOT/bin/worklane lane attach $LANE_NAME --shell\" /dev/null'"; pass lane.attach.shell
 
-# Verify the embedded reference bundle, then protect custom active instructions across attaches.
-remote "set -eu; docs='$REMOTE_PROJECT/.local/share/worklane/agent-docs/current'; test -L \"\$docs\"; for name in lane.md automation.md MIGRATE.md REVISION; do test -s \"\$docs/\$name\"; done; grep -q nvidia-smi \"\$docs/lane.md\"; grep -q 'retain a CPU fallback' \"\$docs/lane.md\"; if grep -q scripts/release-check '$REMOTE_PROJECT/.codex/AGENTS.md'; then exit 1; fi; printf '%s\\n' '# Custom acceptance rule' >>'$REMOTE_PROJECT/.codex/AGENTS.md'; cp '$REMOTE_PROJECT/.codex/AGENTS.md' '$REMOTE_ROOT/agent-custom.md'; printf '%s\\n' '# Acceptance override' >'$REMOTE_PROJECT/.codex/AGENTS.override.md'; cp '$REMOTE_PROJECT/.codex/AGENTS.override.md' '$REMOTE_ROOT/agent-override.md'"
-pass runtime.agent_guidance
+# Fresh lanes have no stock rulebook. User-supplied rules must survive later attaches.
+remote "set -eu; for path in AGENTS.md .codex/AGENTS.md .codex/AGENTS.override.md .local/share/worklane/agent-docs/current; do test ! -e '$REMOTE_PROJECT'/\"\$path\"; test ! -L '$REMOTE_PROJECT'/\"\$path\"; done; mkdir -p '$REMOTE_PROJECT/.codex'; printf '%s\\n' '# Custom acceptance rule' >'$REMOTE_PROJECT/.codex/AGENTS.md'; cp '$REMOTE_PROJECT/.codex/AGENTS.md' '$REMOTE_ROOT/agent-custom.md'; printf '%s\\n' '# Acceptance override' >'$REMOTE_PROJECT/.codex/AGENTS.override.md'; cp '$REMOTE_PROJECT/.codex/AGENTS.override.md' '$REMOTE_ROOT/agent-override.md'"
+pass runtime.agent_guidance.unseeded
 remote "$R '$REMOTE_ROOT/bin/worklane' --json lane upgrade '$LANE_NAME' --force"; pass lane.upgrade; pass lane.upgrade.force
 remote "$R '$REMOTE_ROOT/bin/worklane' --json lane upgrade --all"; pass lane.upgrade.all
 remote "set -eu; container=\$(podman ps --filter 'label=io.worklane.name=$SESSION_NAME' --format '{{.Names}}'); uid=\$(id -u); test -f '$REMOTE_PROJECT/.local/state/worklane-systemd-persisted'; podman exec --user dev --env XDG_RUNTIME_DIR=/run/user/\$uid --env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/\$uid/bus \"\$container\" systemctl --user is-enabled worklane-persistence-acceptance.service; podman exec --user dev --env XDG_RUNTIME_DIR=/run/user/\$uid --env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/\$uid/bus \"\$container\" systemctl --user is-active worklane-persistence-acceptance.service"; pass runtime.user_units.persist
@@ -108,7 +108,7 @@ pass api.shell
 pass api.codex
 pass mcp.streamable_http
 pass mcp.tools
-remote "set -eu; cmp '$REMOTE_ROOT/agent-custom.md' '$REMOTE_PROJECT/.codex/AGENTS.md'; cmp '$REMOTE_ROOT/agent-override.md' '$REMOTE_PROJECT/.codex/AGENTS.override.md'; test -s '$REMOTE_PROJECT/.local/share/worklane/agent-docs/current/MIGRATE.md'"
+remote "set -eu; cmp '$REMOTE_ROOT/agent-custom.md' '$REMOTE_PROJECT/.codex/AGENTS.md'; cmp '$REMOTE_ROOT/agent-override.md' '$REMOTE_PROJECT/.codex/AGENTS.override.md'; test ! -e '$REMOTE_PROJECT/.local/share/worklane/agent-docs/current'; test ! -L '$REMOTE_PROJECT/.local/share/worklane/agent-docs/current'"
 pass runtime.agent_guidance.preserve
 remote "$R sh -c 'container=\$(podman ps --filter \"label=io.worklane.name=$SESSION_NAME\" --format \"{{.Names}}\"); test -n \"\$container\"; test \"\$(podman exec --user dev --workdir /home/dev \"\$container\" gh auth token)\" = worklane-acceptance-fixture'"; pass credentials.github
 remote "$R sh -c 'container=\$(podman ps --filter \"label=io.worklane.name=$SESSION_NAME\" --format \"{{.Names}}\"); test \"\$(podman exec --user dev --workdir /home/dev \"\$container\" jq -r .OPENAI_API_KEY /home/dev/.codex/auth.json)\" = worklane-acceptance-fixture'"

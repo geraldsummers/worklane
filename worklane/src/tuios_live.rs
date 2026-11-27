@@ -48,6 +48,17 @@ struct LaunchIntent {
 fn intent_path(root: &Path, spec: &LaneSpec) -> PathBuf {
     root.join(format!("{}.launch.json", spec.id))
 }
+fn selected_path(root: &Path, spec: &LaneSpec, suffix: &str) -> Result<PathBuf> {
+    let receipt = super::managed_pi::active_receipt(root, spec)?;
+    let name = receipt.file_name().and_then(|v| v.to_str())
+        .context("non-UTF8 managed Pi receipt")?;
+    let key = name.strip_suffix(".credential.json").context("foreign Pi receipt name")?;
+    if key != spec.id && !key.starts_with(&format!("{}.resume-", spec.id)) {
+        bail!("foreign managed Pi receipt key")
+    }
+    if key == spec.id && suffix == "proof" { return Ok(proof_path(root,spec)) }
+    Ok(root.join(format!("{key}.{suffix}.json")))
+}
 fn begin_launch(root: &Path, spec: &LaneSpec, launch: &PiLaunch) -> Result<()> {
     ensure_proof_root(root)?;
     let intent = LaunchIntent {
@@ -64,7 +75,7 @@ fn begin_launch(root: &Path, spec: &LaneSpec, launch: &PiLaunch) -> Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(intent_path(root, spec))
+        .open(selected_path(root, spec, "launch")?)
         .context("prior Pi launch intent remains; uncertain launches must not be retried")?;
     // A partial record is intentionally retained as a fence on write failure.
     serde_json::to_writer(&mut file, &intent)?;
@@ -78,7 +89,7 @@ fn proof_path(root: &Path, spec: &LaneSpec) -> PathBuf {
     root.join(format!("{}.json", spec.id))
 }
 fn read_proof(root: &Path, spec: &LaneSpec) -> Result<PiProcessProof> {
-    let path = proof_path(root, spec);
+    let path = selected_path(root, spec, "proof")?;
     let metadata = fs::symlink_metadata(&path)
         .context("no verified Worklane Pi launch is recorded; refusing to adopt a pane")?;
     if !metadata.file_type().is_file() || metadata.permissions().mode() & 0o077 != 0 {
@@ -99,7 +110,7 @@ pub(crate) fn ensure_proof_root(root: &Path) -> Result<()> {
 }
 fn save_proof(root: &Path, spec: &LaneSpec, proof: &PiProcessProof) -> Result<()> {
     ensure_proof_root(root)?;
-    let path = proof_path(root, spec);
+    let path = selected_path(root, spec, "proof")?;
     if path.exists() || fs::symlink_metadata(&path).is_ok() {
         bail!("Pi launch proof already exists; refusing to overwrite or launch a second agent")
     }
@@ -122,56 +133,133 @@ struct LivePi<'a, R: Runner> {
     uid: String,
     proof_root: &'a Path,
 }
+fn native_call(
+    runner: &impl Runner,
+    spec: &LaneSpec,
+    uid: &str,
+    command: &[String],
+) -> Result<Value> {
+    let mut args = vec![
+        "exec".into(),
+        "--user".into(),
+        "dev".into(),
+        "--workdir".into(),
+        spec.container_home().display().to_string(),
+        "--env".into(),
+        format!("XDG_RUNTIME_DIR=/run/user/{uid}"),
+        spec.container_name(),
+        "tuios".into(),
+    ];
+    args.extend_from_slice(command);
+    let output = runner.run("podman", &args).context("native TUIOS control failed")?;
+    serde_json::from_str(&output).context("TUIOS control returned invalid JSON")
+}
+
+fn read_process(runner: &impl Runner, spec: &LaneSpec, pid: u64) -> Result<Value> {
+    let args = vec![
+        "exec".into(),
+        "--user".into(),
+        "dev".into(),
+        spec.container_name(),
+        "python3".into(),
+        "-c".into(),
+        PROCESS_READ.into(),
+        pid.to_string(),
+    ];
+    let output = runner.run("podman", &args).context("read in-lane pane process identity")?;
+    serde_json::from_str(&output).context("invalid in-lane pane process identity")
+}
+
+fn list_all(runner: &impl Runner, spec: &LaneSpec, uid: &str, session: &str) -> Result<Value> {
+    let reply = native_call(runner, spec, uid, &[
+        "list-agents".into(),
+        "-s".into(),
+        session.into(),
+        "--all".into(),
+        "--json".into(),
+    ])?;
+    if reply["success"] != true || reply["session"] != session || !reply["agents"].is_array() {
+        bail!("TUIOS did not list all windows of the selected session")
+    }
+    Ok(reply)
+}
+
+pub(crate) fn read_saved_session(runner: &impl Runner, spec: &LaneSpec) -> Result<()> {
+    let (_, uid, _) = current_identity(runner)?;
+    let session = spec.session_name();
+    let reply = list_all(runner, spec, &uid, &session)?;
+    let entries = reply["agents"].as_array().context("missing saved windows")?;
+    let mut windows = std::collections::HashSet::new();
+    if entries.is_empty() || !entries.iter().all(|entry| {
+        entry["session"] == session && entry["window_id"].as_str()
+            .is_some_and(|id| !id.is_empty() && windows.insert(id))
+    }) {
+        bail!("saved TUIOS session has missing, foreign or duplicate windows")
+    }
+    Ok(())
+}
+
+pub(crate) fn inspect_saved_pane(runner: &impl Runner, spec: &LaneSpec) -> Result<Value> {
+    if spec.host != "local" || spec.profile.terminal_backend != TerminalBackend::TuiosV3 {
+        bail!("saved pane observation requires a local TUIOS lane")
+    }
+    let _lock = lock_lane_operation(spec)?;
+    super::verify_container_owner(runner, &spec.container_name(), spec)?;
+    let (_, uid, _) = current_identity(runner)?;
+    let session = spec.session_name();
+    let before = list_all(runner, spec, &uid, &session)?;
+    let selected: Vec<_> = before["agents"].as_array().unwrap().iter()
+        .filter(|entry| entry["name"] == tuios_agent::PI_PANE_NAME).collect();
+    let [pane] = selected.as_slice() else {
+        bail!("saved pane observation requires exactly one reserved window")
+    };
+    let id = pane["window_id"].as_str().filter(|id| !id.is_empty())
+        .context("missing saved window ID")?;
+    if pane["session"] != session || pane["state"] != "none" || pane["harness_id"] != "" || pane["identity"] != "" {
+        bail!("reserved window is not inert saved pane metadata")
+    }
+    let window_args = ["get-window".into(), id.into(), "-s".into(), session.clone(), "--json".into()];
+    let window = native_call(runner, spec, &uid, &window_args)?;
+    let pid = window["pid"].as_u64().filter(|pid| *pid > 1 && *pid <= u32::MAX as u64)
+        .context("missing saved shell PID")?;
+    let process = read_process(runner, spec, pid)?;
+    verify_saved_shell(&window, &process, id, pid)?;
+    let after = list_all(runner, spec, &uid, &session)?;
+    let matching: Vec<_> = after["agents"].as_array().unwrap().iter()
+        .filter(|entry| entry["name"] == tuios_agent::PI_PANE_NAME).collect();
+    let after_window = native_call(runner, spec, &uid, &window_args)?;
+    let after_process = read_process(runner, spec, pid)?;
+    verify_saved_shell(&after_window, &after_process, id, pid)?;
+    if matching != selected || after_window["pid"] != pid || after_window["tty"] != window["tty"]
+        || after_process != process {
+        bail!("saved pane changed during observation")
+    }
+    Ok(serde_json::json!({"lane_id": spec.id, "session": session, "window_id": id,
+        "agent_session_id": pane["agent_session_id"].as_str(), "observation_only": true,
+        "process_state": "saved-shell-not-live-agent"}))
+}
+
+fn verify_saved_shell(window: &Value, process: &Value, id: &str, pid: u64) -> Result<()> {
+    if window["success"] != true || window["window_id"] != id || window["agent_state"] != "none"
+        || !window["tty"].as_str().is_some_and(|pty| pty.starts_with("/dev/pts/"))
+        || process["fd0"] != window["tty"] || process["pid"] != pid || process["parent"] != "tuios"
+        || !matches!(process["exe"].as_str(), Some("bash" | "zsh" | "dash" | "sh"))
+        || !process["start_ticks"].as_u64().is_some_and(|ticks| ticks > 0)
+        || !process["boot_id"].as_str().is_some_and(|id| !id.is_empty())
+    {
+        bail!("saved window does not identify an inert TUIOS shell on its PTY")
+    }
+    Ok(())
+}
+
 impl<R: Runner> LivePi<'_, R> {
     fn call(&self, command: &[String]) -> Result<Value> {
-        let mut args = vec![
-            "exec".into(),
-            "--user".into(),
-            "dev".into(),
-            "--workdir".into(),
-            self.spec.container_home().display().to_string(),
-            "--env".into(),
-            format!("XDG_RUNTIME_DIR=/run/user/{}", self.uid),
-            self.spec.container_name(),
-            "tuios".into(),
-        ];
-        args.extend_from_slice(command);
-        let output = self
-            .runner
-            .run("podman", &args)
-            .context("native TUIOS Pi control failed")?;
-        serde_json::from_str(&output).context("TUIOS Pi control returned invalid JSON")
-    }
-    fn process(&self, pid: u64) -> Result<Value> {
-        let args = vec![
-            "exec".into(),
-            "--user".into(),
-            "dev".into(),
-            self.spec.container_name(),
-            "python3".into(),
-            "-c".into(),
-            PROCESS_READ.into(),
-            pid.to_string(),
-        ];
-        let output = self
-            .runner
-            .run("podman", &args)
-            .context("read in-lane Pi process identity")?;
-        serde_json::from_str(&output).context("invalid in-lane Pi process identity")
+        native_call(self.runner, self.spec, &self.uid, command)
     }
 }
 impl<R: Runner> NativePiControl for LivePi<'_, R> {
     fn list_candidates(&mut self, session: &str) -> Result<Vec<AgentObservation>> {
-        let reply = self.call(&[
-            "list-agents".into(),
-            "-s".into(),
-            session.into(),
-            "--all".into(),
-            "--json".into(),
-        ])?;
-        if reply["success"] != true {
-            bail!("TUIOS did not list all agent windows")
-        }
+        let reply = list_all(self.runner, self.spec, &self.uid, session)?;
         // The CLI JSON shape is not the socket envelope.
         let mut native = reply;
         native["type"] = "agent_list".into();
@@ -183,7 +271,7 @@ impl<R: Runner> NativePiControl for LivePi<'_, R> {
         launch: &PiLaunch,
         workspace: &Path,
     ) -> Result<AgentObservation> {
-        match fs::symlink_metadata(proof_path(self.proof_root, self.spec)) {
+        match fs::symlink_metadata(selected_path(self.proof_root, self.spec, "proof")?) {
             Ok(_) => bail!(
                 "prior Pi launch proof remains; inspect the lane instead of launching another Pi"
             ),
@@ -250,7 +338,8 @@ impl<R: Runner> NativePiControl for LivePi<'_, R> {
         let pid = window["pid"]
             .as_u64()
             .context("TUIOS Pi window omitted PID")?;
-        let proof = tuios_agent::verify_pi_process(self.spec, agent, &window, &self.process(pid)?)?;
+        let process = read_process(self.runner, self.spec, pid)?;
+        let proof = tuios_agent::verify_pi_process(self.spec, agent, &window, &process)?;
         if launched {
             save_proof(self.proof_root, self.spec, &proof)?;
         } else if read_proof(self.proof_root, self.spec)? != proof {
@@ -295,6 +384,30 @@ pub(crate) fn inspect_live_pi_with_runner<R: Runner>(
     }))
 }
 
+/** Read-only Pi process observation for a device turn. Unlike a new launch,
+ * this verifies the broker's newest chained native refresh after the original
+ * five-minute credential receipt expires. Never starts or retries a Pi process.
+ */
+pub(crate) fn inspect_live_pi_for_chat_with_runner<R: Runner>(
+    runner: &R, spec: &LaneSpec, root: &Path,
+) -> Result<Value> {
+    if spec.host != "local" || spec.profile.terminal_backend != TerminalBackend::TuiosV3 {
+        bail!("Pi chat observation requires a local managed v3 lane")
+    }
+    let _lock = lock_lane_operation(spec)?;
+    let (_, uid, _) = current_identity(runner)?;
+    let native_hash = super::managed_pi::current_broker_hash(runner,spec,&uid)?;
+    let scope = super::managed_pi::scope_for_chat(root,spec,chrono::Utc::now().timestamp(),&native_hash)?;
+    let mut control = LivePi { runner, spec, uid, proof_root: root };
+    let candidates = control.list_candidates(&spec.session_name())?;
+    let [agent] = candidates.as_slice() else {
+        bail!("Pi chat requires exactly one reserved original process")
+    };
+    control.verify_live_process(agent,false)?;
+    Ok(serde_json::json!({"lane_id":spec.id,"generation":scope.generation,
+        "proof":read_proof(root,spec)?,"observation_only":true}))
+}
+
 pub(crate) fn ensure_live_pi_with_runner<R: Runner>(
     runner: &R,
     spec: &LaneSpec,
@@ -310,7 +423,11 @@ pub(crate) fn ensure_live_pi_with_runner<R: Runner>(
     ensure_proof_root(root)?;
     // Expired/pending scoped delivery blocks both new launch and existing reuse.
     // It is not a provider-side revocation mechanism for an already running Pi.
-    super::managed_pi::scope(root, spec, chrono::Utc::now().timestamp())?;
+    let scope = super::managed_pi::scope(root, spec, chrono::Utc::now().timestamp())?;
+    if super::managed_pi::is_managed(spec)? {
+        let scoped = scope.as_ref().context("managed lane requires a delivered broker bearer before Pi launch")?;
+        super::managed_pi::start_broker_bridge(runner, spec, root, scoped)?;
+    }
     let (_, uid, _) = current_identity(runner)?;
     let mut control = LivePi {
         runner,
@@ -356,6 +473,11 @@ mod tests {
                 .into());
             }
             assert_eq!(program, "podman");
+            if args[0] == "inspect" {
+                assert!(args[2].contains("io.worklane.id"));
+                let name = args.last().unwrap();
+                return Ok(format!("{}|private-native", name.strip_prefix("worklane-private-native-").unwrap()));
+            }
             assert_eq!(args[0], "exec");
             let mut state = self.0.lock().unwrap();
             let command = if let Some(index) = args.iter().position(|arg| arg == "tuios") {
@@ -364,10 +486,10 @@ mod tests {
                 assert!(args.contains(&"python3".into()));
                 assert!(args.iter().any(|arg| arg.contains("/proc/")));
                 assert_eq!(args.last().map(String::as_str), Some("52"));
-                let name = if state.mode == "shell" { "bash" } else { "pi" };
+                let name = if matches!(state.mode, "shell" | "restored-shell") { "bash" } else { "pi" };
                 return Ok(serde_json::json!({
                     "pid":52,"tty":"/dev/pts/1","fd0":"/dev/pts/1",
-                    "argv0":name,"exe":"node","parent":"tuios",
+                    "argv0":name,"exe":if state.mode == "restored-shell" { "bash" } else { "node" },"parent":"tuios",
                     "boot_id":"private-boot","start_ticks":if state.mode == "reused-pid" { 999 } else { 12345 },
                 }).to_string());
             };
@@ -380,13 +502,14 @@ mod tests {
                 "list-agents" => {
                     assert!(command.contains(&"--all".into()));
                     assert!(command.windows(2).any(|args| args == ["-s", session]));
-                    let present = state.started || state.mode == "restored-shell";
+                    let saved_metadata = matches!(state.mode, "restored-shell" | "false-shell");
+                    let present = state.started || saved_metadata;
                     Ok(serde_json::json!({"success":true,"session":session,"agents":
                         if present { vec![serde_json::json!({
                             "session":session,"window_id":"window-private","name":"worklane-pi",
-                            "harness_id":if state.mode == "restored-shell" { "" } else { "pi" },
-                            "identity":if state.mode == "restored-shell" { "" } else { "report" },
-                            "state":if state.mode == "restored-shell" { "none" } else { "idle" },
+                            "harness_id":if saved_metadata { "" } else { "pi" },
+                            "identity":if saved_metadata { "" } else { "report" },
+                            "state":if saved_metadata { "none" } else { "idle" },
                             "title":"π - dev","agent_session_id":"historical-conversation"
                         })] } else { vec![] }
                     }).to_string())
@@ -415,7 +538,7 @@ mod tests {
                 .to_string()),
                 "get-window" => Ok(serde_json::json!({
                     "success":true,"window_id":"window-private","pid":52,"tty":"/dev/pts/1",
-                    "agent_state":"idle","title":"π - dev"
+                    "agent_state":if matches!(state.mode, "restored-shell" | "false-shell") { "none" } else { "idle" },"title":"π - dev"
                 })
                 .to_string()),
                 other => panic!("unexpected native command {other}"),
@@ -436,6 +559,26 @@ mod tests {
             },
         )
         .unwrap()
+    }
+    #[test]
+    fn saved_session_observes_original_shell_but_never_adopts_a_matching_node_pid() {
+        let root = std::env::temp_dir().join(format!("worklane-saved-pane-{}", uuid::Uuid::new_v4()));
+        let mut spec = lane(&root);
+        fs::create_dir_all(&spec.project_path).unwrap();
+        spec.name = "changed-display-only".into();
+        let fake = FakeNative::new();
+        assert!(read_saved_session(&fake, &spec).is_err()); // No fallback to `new`.
+        fake.0.lock().unwrap().mode = "restored-shell";
+        read_saved_session(&fake, &spec).unwrap();
+        let observed = inspect_saved_pane(&fake, &spec).unwrap();
+        assert_eq!(observed["session"], "private-native");
+        assert_eq!(observed["window_id"], "window-private");
+        assert_eq!(observed["agent_session_id"], "historical-conversation");
+        assert_eq!(observed["process_state"], "saved-shell-not-live-agent");
+        fake.0.lock().unwrap().mode = "false-shell";
+        assert!(inspect_saved_pane(&fake, &spec).unwrap_err().to_string().contains("inert TUIOS shell"));
+        assert_eq!(fake.0.lock().unwrap().launches, 0);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn first_launch_records_process_and_attach_reuses_only_exact_identity() {

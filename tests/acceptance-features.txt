@@ -42,7 +42,7 @@ lane.upgrade.force
 mcp.streamable_http
 mcp.tools
 registry.init
-runtime.agent_guidance
+runtime.agent_guidance.unseeded
 runtime.agent_guidance.preserve
 runtime.git_index_safety
 runtime.git_shared_scans

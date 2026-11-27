@@ -2,6 +2,22 @@
 name = "worklane"
 version.workspace = true
 edition.workspace = true
+autotests = false
+
+[features]
+default = []
+# CLI/API lifecycle tests can launch external controllers; never part of cargo test --workspace.
+native-rig-tests = []
+
+[[test]]
+name = "api"
+path = "tests/api.rs"
+required-features = ["native-rig-tests"]
+
+[[test]]
+name = "cli_lifecycle"
+path = "tests/cli_lifecycle.rs"
+required-features = ["native-rig-tests"]
 
 [dependencies]
 anyhow.workspace = true
@@ -15,4 +31,6 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 toml.workspace = true
 uuid.workspace = true
+libc.workspace = true
+sha2.workspace = true
 worklane-core = { path = "../worklane-core" }

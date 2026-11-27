@@ -2,6 +2,17 @@
 name = "lane"
 version.workspace = true
 edition.workspace = true
+autotests = false
+
+[features]
+default = []
+# PTY/external process smoke is never in the ordinary workspace test graph.
+native-rig-tests = []
+
+[[test]]
+name = "tui_smoke"
+path = "tests/tui_smoke.rs"
+required-features = ["native-rig-tests"]
 
 [dependencies]
 anyhow.workspace = true
